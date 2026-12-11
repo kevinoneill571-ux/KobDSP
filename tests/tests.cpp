@@ -12,9 +12,11 @@ using kt::fmt;
 static constexpr double fs = 48000.0;
 
 //==============================================================================
-static double cutGain (CutFilter::Type type, int order, double fc, double f)
+static double cutGain (CutFilter::Type type, int order, double fc, double f, bool antiCramp = false)
 {
     CutFilter cf (type, order);
+    cf.setHighCutTop (1.0e12);   // measure the filter itself, without the edge fade
+    cf.setAntiCramp (antiCramp);
     cf.prepare (fs, 1);
     cf.reset (true, fc);
     std::vector<double> y (96000);
@@ -340,9 +342,70 @@ static void testOversampler()
     }
 }
 
+//==============================================================================
+static double analogDb (int order, double fc, double f) { return -10.0 * std::log10 (1.0 + std::pow (f / fc, 2.0 * order)); }
+
+static void testAntiCramp()
+{
+    std::printf ("\nCutFilter anti-cramp (high cut)\n");
+    // Near Nyquist the bilinear design falls away from the analog curve; matched sections don't.
+    const double bil = kt::db (cutGain (CutFilter::Type::highCut, 2, 15000, 18000)) - analogDb (2, 15000, 18000);
+    const double mat = kt::db (cutGain (CutFilter::Type::highCut, 2, 15000, 18000, true)) - analogDb (2, 15000, 18000);
+    check (bil < -1.0, fmt ("bilinear 15 kHz cut is cramped at 18 kHz (%.2f dB off analog)", bil));
+    check (std::abs (mat) < 0.5, fmt ("anti-cramped 15 kHz cut stays near the analog curve at 18 kHz (%.2f dB off)", mat));
+
+    // What it draws is what it does.
+    double worstDraw = 0;
+    for (int order : { 1, 2, 3, 8 })
+        for (double fc : { 1000.0, 16000.0, 20000.0 })
+            for (double f : { 500.0, 12000.0, 19000.0, 21000.0 })
+                worstDraw = std::max (worstDraw, std::abs (kt::db (cutGain (CutFilter::Type::highCut, order, fc, f, true))
+                                                         - kt::db (CutFilter::magnitude (CutFilter::Type::highCut, order, f, fc, fs, true))));
+    check (worstDraw < 0.01, fmt ("magnitude (..., antiCramp) matches the measured response (%.4f dB)", worstDraw));
+
+    // Against the analog curve, down to -40 dB and up to Nyquist: within about 1.25 dB per
+    // second-order section, and always much closer than bilinear.
+    for (int order = 1; order <= CutFilter::maxOrder; ++order)
+    {
+        double worstM = 0, worstB = 0, ratio = 1e9;
+        for (double fc : { 1000.0, 8000.0, 16000.0, 20000.0 })
+        {
+            double wm = 0, wb = 0;
+            for (double f = 100.0; f < 0.4999 * fs; f *= 1.02)
+            {
+                const double an = analogDb (order, fc, f);
+                if (an < -40.0) continue;
+                wm = std::max (wm, std::abs (kt::db (CutFilter::magnitude (CutFilter::Type::highCut, order, f, fc, fs, true)) - an));
+                wb = std::max (wb, std::abs (kt::db (CutFilter::magnitude (CutFilter::Type::highCut, order, f, fc, fs)) - an));
+            }
+            worstM = std::max (worstM, wm); worstB = std::max (worstB, wb); ratio = std::min (ratio, wb / std::max (wm, 1e-9));
+        }
+        check (worstM < 1.25 * ((order + 1) / 2) && ratio > 2.5,
+               fmt ("order %.0f: worst %.2f dB off analog (bilinear %.2f dB)", order, worstM, worstB) + fmt (", at least %.1fx closer", ratio));
+    }
+
+    // Glide across the whole range with anti-cramp on: stays finite and bounded.
+    CutFilter cf (CutFilter::Type::highCut, 5);
+    cf.setAntiCramp (true);
+    cf.prepare (fs, 1);
+    kt::Noise noise;
+    double peak = 0;
+    for (int i = 0; i < 96000; ++i)
+    {
+        cf.tick (i % 24000 < 12000, i % 6000 < 3000 ? 60.0 : 21000.0);
+        peak = std::max (peak, std::abs (cf.process (0, noise.next())));
+    }
+    check (std::isfinite (peak) && peak < 4.0, fmt ("sweeps and switching stay stable (peak %.2f)", peak));
+
+    // Low cut ignores it.
+    check (cutGain (CutFilter::Type::lowCut, 2, 1000, 3000, true) == cutGain (CutFilter::Type::lowCut, 2, 1000, 3000),
+           "a low cut is unchanged by setAntiCramp");
+}
+
 int main()
 {
     testCutFilter();
+    testAntiCramp();
     testCrossover<LinkwitzRiley4> ("LinkwitzRiley4");
     testCrossover<LinkwitzRiley2> ("LinkwitzRiley2");
     testFet();

@@ -9,6 +9,10 @@
 //   a low cut fades out below 10 Hz and is transparent at 0 Hz; a high cut fades out
 //   over its top 1.25x (16 -> 20 kHz by default) and is transparent at the top.
 // - With order 4 and the defaults it is sample-for-sample CrystalShift's Low Cut / Hi Cut.
+// - Optional anti-cramping for the high cut (setAntiCramp): magnitude-matched sections
+//   (Vicanek, "Matched Second Order Digital Filters", 2016) keep the analog shape right up
+//   to Nyquist, where the bilinear design gets squashed. Use it when not oversampling.
+//   Order 2 is GritStrip's LPF.
 //
 // Standalone: only the C++ standard library, no other KobDSP header.
 #pragma once
@@ -32,6 +36,7 @@ public:
     void setOrder (int order)
     {
         n = std::clamp (order, 1, maxOrder);
+        coefHz = -1.0;
         clearState();
     }
     int getOrder() const noexcept { return n; }
@@ -44,12 +49,23 @@ public:
     void setLowCutFadeHz (double hz) noexcept { lowFadeHz = std::max (1.0e-6, hz); }
     /** High cut: fully transparent at this frequency, fully in at top / ratio (defaults 20 kHz, 1.25). */
     void setHighCutTop (double hz, double ratio = 1.25) noexcept { topHz = hz; topRatio = std::max (1.000001, ratio); }
+    /** High cut only: magnitude-matched (anti-cramped) sections instead of bilinear ones, so the
+        response keeps its analog shape near Nyquist. Clears the filter state. No effect on a low cut. */
+    void setAntiCramp (bool on)
+    {
+        antiCramp = on;
+        coefHz = -1.0;
+        clearState();
+        if (fs > 0.0) updateCoef();
+    }
+    bool getAntiCramp() const noexcept { return antiCramp; }
 
     void prepare (double sampleRate, int numChannels)
     {
         fs = sampleRate;
         freqSmooth = coefFor (glideMs);
         fadeCoef = coefFor (fadeMs);
+        coefHz = -1.0;
         st.assign ((size_t) std::max (1, numChannels), State {});
     }
 
@@ -79,8 +95,16 @@ public:
         const bool hp = kind == Type::lowCut;
         double y = x;
         int i = 0;
-        for (; i < n / 2; ++i) y = s.svf[i].tick (y, g, damping (n, i), hp);
-        if (n & 1) y = s.one.tick (y, g, hp);
+        if (matched())
+        {
+            for (; i < n / 2; ++i) y = s.bq[i].tick (y, mc[i]);
+            if (n & 1) y = s.bq[maxOrder / 2].tick (y, mc[maxOrder / 2]);
+        }
+        else
+        {
+            for (; i < n / 2; ++i) y = s.svf[i].tick (y, g, damping (n, i), hp);
+            if (n & 1) y = s.one.tick (y, g, hp);
+        }
         const double amt = enable * edgeAmount();
         return x + amt * (y - x);
     }
@@ -101,9 +125,28 @@ public:
     /** True while the filter is (or is fading) in. */
     bool isActive() const noexcept { return enable >= 1e-6; }
 
-    /** Magnitude of the analog-matched response at f, for drawing curves (no edge fade applied). */
-    static double magnitude (Type type, int order, double f, double cutoff, double sampleRate)
+    /** Magnitude of the filter's response at f, for drawing curves (no edge fade applied).
+        Pass antiCramp to match a high cut that uses setAntiCramp (true). */
+    static double magnitude (Type type, int order, double f, double cutoff, double sampleRate, bool antiCramp = false)
     {
+        if (antiCramp && type == Type::highCut)
+        {
+            const int o = std::clamp (order, 1, maxOrder);
+            const double w = 2.0 * pi * clampHz (Type::highCut, cutoff, sampleRate) / sampleRate;
+            const double v = 2.0 * pi * std::clamp (f, 0.0, 0.5 * sampleRate) / sampleRate;
+            const double cr = std::cos (v), ci = -std::sin (v), c2r = std::cos (2.0 * v), c2i = -std::sin (2.0 * v);
+            double mag = 1.0;
+            Coefs c[maxOrder / 2 + 1];
+            design (o, w, c);
+            for (int i = 0; i < o / 2 + (o & 1); ++i)
+            {
+                const Coefs& q = c[i < o / 2 ? i : maxOrder / 2];
+                const double nr = q.b0 + q.b1 * cr + q.b2 * c2r, ni = q.b1 * ci + q.b2 * c2i;
+                const double dr = 1.0 + q.a1 * cr + q.a2 * c2r, di = q.a1 * ci + q.a2 * c2i;
+                mag *= std::sqrt ((nr * nr + ni * ni) / (dr * dr + di * di));
+            }
+            return mag;
+        }
         const double w = std::tan (3.14159265358979323846 * std::clamp (f, 0.0, 0.4999 * sampleRate) / sampleRate)
                        / std::tan (3.14159265358979323846 * std::clamp (cutoff, 1.0e-3, 0.4999 * sampleRate) / sampleRate);
         const double r = type == Type::lowCut ? (w > 0.0 ? 1.0 / w : 1.0e300) : w;
@@ -153,7 +196,78 @@ private:
             return highPass ? x - lp : lp;
         }
     };
-    struct State { Svf svf[maxOrder / 2]; OnePole one; };
+    // Anti-cramped sections: a biquad (or first-order, b2 = a2 = 0) in transposed direct form II.
+    struct Coefs { double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; };
+    struct Df2t
+    {
+        double z1 = 0, z2 = 0;
+        double tick (double x, const Coefs& c)
+        {
+            const double y = c.b0 * x + z1;
+            z1 = c.b1 * x - c.a1 * y + z2;
+            z2 = c.b2 * x - c.a2 * y;
+            return y;
+        }
+    };
+    struct State { Svf svf[maxOrder / 2]; OnePole one; Df2t bq[maxOrder / 2 + 1]; };
+
+    static constexpr double pi = 3.14159265358979323846;
+
+    static double clampHz (Type type, double hz, double sampleRate)
+    {
+        return std::clamp (hz, type == Type::lowCut ? 1.0 : 10.0, 0.45 * sampleRate);
+    }
+
+    // Butterworth low-pass sections at w (radians/sample), magnitude-matched: poles by impulse
+    // invariance, zeros solved so the digital magnitude equals the analog one at DC, Nyquist
+    // and the cutoff. A pair too close to Nyquist for impulse invariance falls back to bilinear.
+    // c[0 .. order/2 - 1] are the second-order sections, c[maxOrder / 2] the first-order one.
+    static void design (int order, double w, Coefs* c)
+    {
+        for (int i = 0; i < order / 2; ++i)
+            if (! matched2 (w, damping (order, i), c[i])) bilinear2 (w, damping (order, i), c[i]);
+        if (order & 1)
+        {
+            const double p = std::exp (-w), m = w / std::sqrt (w * w + pi * pi);
+            Coefs& q = c[maxOrder / 2];
+            q = Coefs {};
+            q.b0 = 0.5 * ((1.0 - p) + m * (1.0 + p));
+            q.b1 = 0.5 * ((1.0 - p) - m * (1.0 + p));
+            q.a1 = -p;
+        }
+    }
+
+    // H(s) = w^2 / (s^2 + k w s + w^2), matched (Vicanek 2016), as in GritStrip's LPF.
+    static bool matched2 (double w, double k, Coefs& c)
+    {
+        const double d1 = w * k, d0 = w * w, n0 = w * w;
+        const double wp = std::sqrt (d0), zeta = d1 / (2.0 * wp);
+        if (wp * std::sqrt (std::max (0.0, 1.0 - zeta * zeta)) > 0.92 * pi || wp > 1.6 * pi) return false;
+        const double e = std::exp (-zeta * wp);
+        const double a1 = zeta <= 1.0 ? -2.0 * e * std::cos (wp * std::sqrt (1.0 - zeta * zeta))
+                                      : -2.0 * e * std::cosh (wp * std::sqrt (zeta * zeta - 1.0));
+        const double a2 = e * e;
+        auto mag2 = [&] (double v) { const double dr = d0 - v * v, di = d1 * v; return n0 * n0 / (dr * dr + di * di); };
+        const double A0 = (1 + a1 + a2) * (1 + a1 + a2), A1 = (1 - a1 + a2) * (1 - a1 + a2), A2 = -4.0 * a2;
+        const double B0 = A0 * mag2 (0.0), B1 = A1 * mag2 (pi);
+        const double wm = std::clamp (w, 1.0e-4, 0.95 * pi);
+        const double sh = std::sin (wm * 0.5) * std::sin (wm * 0.5);
+        const double phi0 = 1.0 - sh, phi1 = sh, phi2 = 4.0 * phi0 * phi1;
+        const double B2 = (mag2 (wm) * (A0 * phi0 + A1 * phi1 + A2 * phi2) - B0 * phi0 - B1 * phi1) / phi2;
+        const double sB0 = std::sqrt (B0), sB1 = std::sqrt (B1), W = 0.5 * (sB0 + sB1);
+        const double b0 = 0.5 * (W + std::sqrt (std::max (0.0, W * W + B2)));
+        if (b0 <= 0.0) return false;
+        c.b0 = b0; c.b1 = 0.5 * (sB0 - sB1); c.b2 = -B2 / (4.0 * b0); c.a1 = a1; c.a2 = a2;
+        return true;
+    }
+
+    static void bilinear2 (double w, double k, Coefs& c)
+    {
+        const double cw = std::cos (w), al = std::sin (w) * k * 0.5, inv = 1.0 / (1.0 + al);
+        c.b0 = c.b2 = 0.5 * (1.0 - cw) * inv; c.b1 = (1.0 - cw) * inv; c.a1 = -2.0 * cw * inv; c.a2 = (1.0 - al) * inv;
+    }
+
+    bool matched() const noexcept { return antiCramp && kind == Type::highCut; }
 
     double coefFor (double ms) const { return ms <= 0.0 ? 1.0 : 1.0 - std::exp (-1.0 / (ms * 0.001 * fs)); }
 
@@ -167,6 +281,7 @@ private:
     {
         const double f = std::clamp (freq, kind == Type::lowCut ? 1.0 : 10.0, 0.45 * fs);
         g = std::tan (3.14159265358979 * f / fs);
+        if (matched() && f != coefHz) { design (n, 2.0 * pi * f / fs, mc); coefHz = f; }
     }
 
     void clearState() { for (auto& s : st) s = State {}; }
@@ -174,7 +289,9 @@ private:
     Type kind;
     int n = 2;
     double fs = 48000.0, glideMs = 20.0, fadeMs = 10.0, lowFadeHz = 10.0, topHz = 20000.0, topRatio = 1.25;
-    double freqSmooth = 0.001, fadeCoef = 0.002, enable = 0.0, freq = 0.0, g = 0.0;
+    double freqSmooth = 0.001, fadeCoef = 0.002, enable = 0.0, freq = 0.0, g = 0.0, coefHz = -1.0;
+    bool antiCramp = false;
+    Coefs mc[maxOrder / 2 + 1];
     std::vector<State> st;
 };
 } // namespace kobdsp

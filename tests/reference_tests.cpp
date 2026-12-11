@@ -4,6 +4,7 @@
 #include "kobdsp/kobdsp.h"
 #include "test_util.h"
 
+#include "Biquad.h"           // GritStrip (its LPF is the anti-cramped order-2 high cut)
 #include "ToneStages.h"       // CrystalShift
 #include "subforge_fet.h"     // SubForge DSP.h, FET part only (run.sh extracts it; tests/juce_shim stands in for JUCE)
 #include "ClarionCore.h"      // Clarion
@@ -111,9 +112,36 @@ static void testClarion()
     check (same, "150 Hz / 1.2 kHz split = Clarion's low / mid / high, bit for bit");
 }
 
+static void testGritStrip()
+{
+    std::printf ("\nGritStrip\n");
+    // GritStrip's LPF: grit::Biquad::setLowpassMatched (f, Q, fs), single precision in and out.
+    double maxDiff = 0, sig = 0;
+    for (double fsr : { 48000.0, 96000.0 })
+        for (double hz : { 3000.0, 9000.0, 15000.0, 21000.0 })
+        {
+            grit::Biquad theirs;
+            theirs.setLowpassMatched (hz, 1.0 / std::sqrt (2.0), fsr);
+            kobdsp::CutFilter ours (kobdsp::CutFilter::Type::highCut, 2);
+            ours.setAntiCramp (true); ours.setHighCutTop (1.0e12); ours.setGlideMs (0);
+            ours.prepare (fsr, 1); ours.reset (true, hz);
+            kt::Noise noise;
+            for (int i = 0; i < 48000; ++i)
+            {
+                const float x = (float) noise.next();
+                ours.tick (true, hz);
+                const float a = theirs.process (x, 0), b = (float) ours.process (0, x);
+                maxDiff = std::max (maxDiff, (double) std::abs (a - b));
+                sig = std::max (sig, (double) std::abs (a));
+            }
+        }
+    check (maxDiff == 0.0 && sig > 0.1, fmt ("anti-cramped order 2 high cut = GritStrip's LPF (Q = 1/sqrt 2), 3-21 kHz at 48 and 96 kHz, bit for bit (max diff %g)", maxDiff));
+}
+
 int main()
 {
     testCrystalShift();
+    testGritStrip();
     testSubForge();
     testClarion();
     return kt::finish();
