@@ -1,0 +1,120 @@
+// Sample-for-sample comparisons with the plug-in code each KobDSP piece came from, so a
+// plug-in can switch to KobDSP without changing its sound. Needs the sibling projects
+// (CrystalShift, SubForge, Clarion) next to KobDSP; tests/run.sh skips this file otherwise.
+#include "kobdsp/kobdsp.h"
+#include "test_util.h"
+
+#include "ToneStages.h"       // CrystalShift
+#include "subforge_fet.h"     // SubForge DSP.h, FET part only (run.sh extracts it; tests/juce_shim stands in for JUCE)
+#include "ClarionCore.h"      // Clarion
+
+using kt::check;
+using kt::fmt;
+
+static constexpr double fs = 48000.0;
+
+template <typename Theirs>
+static double compareCut (kobdsp::CutFilter::Type type)
+{
+    Theirs theirs;
+    kobdsp::CutFilter ours (type, 4);
+    theirs.prepare (fs, 2); ours.prepare (fs, 2);
+    const double start = type == kobdsp::CutFilter::Type::lowCut ? 0.0 : 20000.0;
+    theirs.reset (false, start); ours.reset (false, start);
+    kt::Noise noise;
+    double maxDiff = 0;
+    bool on = false;
+    double hz = start;
+    for (int i = 0; i < 4 * 48000; ++i)
+    {
+        if (i % 9000 == 0) on = ! on;
+        if (i % 4000 == 0) hz = type == kobdsp::CutFilter::Type::lowCut ? 1000.0 * std::abs (noise.next()) : 500.0 + 19500.0 * std::abs (noise.next());
+        theirs.tick (on, hz); ours.tick (on, hz);
+        for (int c = 0; c < 2; ++c)
+        {
+            const double x = noise.next();
+            maxDiff = std::max (maxDiff, std::abs (theirs.process (c, x) - ours.process (c, x)));
+        }
+    }
+    return maxDiff;
+}
+
+static void testCrystalShift()
+{
+    std::printf ("CutFilter vs CrystalShift\n");
+    const double lo = compareCut<ssb::LowCut> (kobdsp::CutFilter::Type::lowCut);
+    check (lo == 0.0, fmt ("order 4 low cut = CrystalShift Low Cut, with automation and switching (max diff %g)", lo));
+    const double hi = compareCut<ssb::HighCut> (kobdsp::CutFilter::Type::highCut);
+    check (hi == 0.0, fmt ("order 4 high cut = CrystalShift Hi Cut, with automation and switching (max diff %g)", hi));
+}
+
+static void testSubForge()
+{
+    std::printf ("FetCompressor vs SubForge\n");
+    for (int stereo = 0; stereo < 2; ++stereo)
+    {
+        sf::FetCompressor theirs;
+        kobdsp::FetCompressor ours;
+        theirs.prepare (fs); ours.prepare (fs, 2);
+        kt::Noise noise;
+        bool same = true;
+        float meterDiff = 0;
+        for (int b = 0; b < 400; ++b)
+        {
+            sf::FetParams tp;
+            kobdsp::FetParams op;
+            tp.inputDb = op.inputDb = (float) (20.0 * std::abs (noise.next()));
+            tp.outputDb = op.outputDb = (float) (6.0 * noise.next());
+            tp.attackKnob = op.attackKnob = (float) (1.0 + 6.0 * std::abs (noise.next()));
+            tp.releaseKnob = op.releaseKnob = (float) (1.0 + 6.0 * std::abs (noise.next()));
+            tp.ratioMode = op.ratioMode = b % 5;
+            tp.mix = op.mix = b % 3 == 0 ? 0.5f : 1.0f;
+            float a[2][256], o[2][256];
+            for (int i = 0; i < 256; ++i)
+                for (int c = 0; c < 2; ++c) a[c][i] = o[c][i] = (float) (0.7 * noise.next());
+            theirs.process (a[0], stereo ? a[1] : nullptr, 256, tp);
+            ours.process (o[0], stereo ? o[1] : nullptr, 256, op);
+            for (int i = 0; i < 256; ++i)
+                for (int c = 0; c < (stereo ? 2 : 1); ++c) same = same && a[c][i] == o[c][i];
+            meterDiff = std::max (meterDiff, std::abs (theirs.meterDb.load() - ours.meterDb.load()));
+        }
+        check (same && meterDiff == 0.0f, std::string (stereo ? "stereo" : "mono")
+               + ": every ratio, all knobs moving = SubForge FET, bit for bit (meter too)");
+    }
+}
+
+static void testClarion()
+{
+    std::printf ("ThreeBandSplit<LinkwitzRiley2> vs Clarion 822 band split\n");
+    const double fLo = 150.0, fHi = 1200.0;
+    clarion::OnePole lpa, lpb, apLo, hpa, hpb, mla, mlb, hha, hhb;
+    lpa.set (clarion::OnePole::LP, fLo, fs); lpb.set (clarion::OnePole::LP, fLo, fs); apLo.set (clarion::OnePole::AP, fHi, fs);
+    hpa.set (clarion::OnePole::HP, fLo, fs); hpb.set (clarion::OnePole::HP, fLo, fs);
+    mla.set (clarion::OnePole::LP, fHi, fs); mlb.set (clarion::OnePole::LP, fHi, fs);
+    hha.set (clarion::OnePole::HP, fHi, fs); hhb.set (clarion::OnePole::HP, fHi, fs);
+    kobdsp::ThreeBandSplit<kobdsp::LinkwitzRiley2> ours;
+    ours.prepare (fs, 1);
+    ours.setCutoffs (fLo, fHi);
+    kt::Noise noise;
+    bool same = true;
+    for (int i = 0; i < 96000; ++i)
+    {
+        const double v = noise.next() * (i > 90000 ? 0.0 : 1.0);   // ends in silence: denormal flushing too
+        const double low = apLo.tick (lpb.tick (lpa.tick (v)));
+        const double r = -hpb.tick (hpa.tick (v));
+        const double mid = mlb.tick (mla.tick (r));
+        const double hi = -hhb.tick (hha.tick (r));
+        double l, m, h;
+        ours.split (0, v, l, m, h);
+        same = same && l == low && m == mid && h == hi;
+    }
+    check (same, "150 Hz / 1.2 kHz split = Clarion's low / mid / high, bit for bit");
+}
+
+int main()
+{
+    testCrystalShift();
+    testSubForge();
+    testClarion();
+    return kt::finish();
+}
