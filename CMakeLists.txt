@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.21)
 project(KobDSP VERSION 0.1.0 LANGUAGES CXX)
 
 # Header-only: link `kobdsp` to get the include path and C++17.
