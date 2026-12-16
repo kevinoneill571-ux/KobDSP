@@ -1,6 +1,6 @@
 // Sample-for-sample comparisons with the plug-in code each KobDSP piece came from, so a
 // plug-in can switch to KobDSP without changing its sound. Needs the sibling projects
-// (CrystalShift, SubForge, Clarion) next to KobDSP; tests/run.sh skips this file otherwise.
+// (CrystalShift, SubForge, Clarion, GritStrip, Duress) next to KobDSP; tests/run.sh skips this file otherwise.
 #include "kobdsp/kobdsp.h"
 #include "test_util.h"
 
@@ -8,6 +8,7 @@
 #include "ToneStages.h"       // CrystalShift
 #include "subforge_fet.h"     // SubForge DSP.h, FET part only (run.sh extracts it; tests/juce_shim stands in for JUCE)
 #include "ClarionCore.h"      // Clarion
+#include "DuressDSP.h"        // Duress (namespace duress; ours is kobdsp::duress)
 
 using kt::check;
 using kt::fmt;
@@ -138,11 +139,74 @@ static void testGritStrip()
     check (maxDiff == 0.0 && sig > 0.1, fmt ("anti-cramped order 2 high cut = GritStrip's LPF (Q = 1/sqrt 2), 3-21 kHz at 48 and 96 kHz, bit for bit (max diff %g)", maxDiff));
 }
 
+static void testDuress()
+{
+    std::printf ("Duress\n");
+    // a sweep of settings, changed every 0.4 s mid-stream: every ratio, grit type, detector and Mix
+    std::vector<duress::Params> settings;
+    for (int r = 0; r < 5; ++r)
+        for (int g = 0; g < 3; ++g)
+        {
+            duress::Params p;
+            p.ratio = r; p.gritType = g;
+            p.input = 2.0f + 1.5f * (float) r; p.attack = (float) (r + g) * 1.3f; p.release = 0.5f + (float) g;
+            p.output = 4.0f + (float) g; p.detHp = (r & 1) != 0; p.detBand = g == 1; p.link = r != 2;
+            p.dist = g == 2 ? 3 : (r == 1 ? 2 : 0); p.audioHp = r == 3; p.active = ! (r == 4 && g == 0);
+            p.grit = (float) ((r * 3 + g) % 11); p.mix = r == 1 ? 40.0f : 100.0f;
+            settings.push_back (p);
+        }
+    double maxDiff = 0, sig = 0, meterDiff = 0;
+    bool sameLatency = true;
+    for (double rate : { 44100.0, 48000.0, 96000.0 })
+        for (int ch : { 1, 2 })
+        {
+            duress::Engine theirs;
+            kobdsp::duress::Engine ours;
+            theirs.prepare (rate, 256, ch); ours.prepare (rate, 256, ch);
+            sameLatency = sameLatency && theirs.latency() == ours.latency();
+            kt::Noise noise;
+            std::vector<float> a0 (256), a1 (256), b0 (256), b1 (256);
+            const int blocks = (int) (rate * 0.4 / 200) * (int) settings.size();
+            double phase = 0;
+            for (int k = 0; k < blocks; ++k)
+            {
+                const auto& p = settings[(size_t) (k / (int) (rate * 0.4 / 200)) % settings.size()];
+                kobdsp::duress::Params q;
+                q.input = p.input; q.attack = p.attack; q.release = p.release; q.output = p.output; q.ratio = p.ratio;
+                q.detHp = p.detHp; q.detBand = p.detBand; q.link = p.link; q.dist = p.dist; q.audioHp = p.audioHp;
+                q.active = p.active; q.grit = p.grit; q.gritType = p.gritType; q.mix = p.mix;
+                theirs.setParams (p); ours.setParams (q);
+                const int n = 200 + (k % 3) * 17;   // uneven blocks
+                for (int i = 0; i < n; ++i)
+                {
+                    phase += 2.0 * kt::pi * 90.0 / rate;
+                    const float env = (i % 64) < 8 ? 1.0f : 0.25f;
+                    a0[(size_t) i] = b0[(size_t) i] = env * (float) (0.6 * std::sin (phase) + 0.2 * noise.next());
+                    a1[(size_t) i] = b1[(size_t) i] = env * (float) (0.5 * std::sin (phase * 1.01) + 0.2 * noise.next());
+                }
+                float* ta[] = { a0.data(), a1.data() };
+                float* tb[] = { b0.data(), b1.data() };
+                theirs.process (ta, ch, n); ours.process (tb, ch, n);
+                for (int c = 0; c < ch; ++c)
+                    for (int i = 0; i < n; ++i)
+                    {
+                        maxDiff = std::max (maxDiff, (double) std::abs (ta[c][i] - tb[c][i]));
+                        sig = std::max (sig, (double) std::abs (ta[c][i]));
+                    }
+                meterDiff = std::max (meterDiff, (double) std::abs (theirs.takeMeter() - ours.takeMeter()));
+            }
+        }
+    check (sameLatency, "same latency as Duress at 44.1, 48 and 96 kHz");
+    check (maxDiff == 0.0 && sig > 0.1, fmt ("Duress engine: every ratio, grit type and detector, mono and stereo, 44.1/48/96 kHz, settings moving: bit for bit (max diff %g)", maxDiff));
+    check (meterDiff == 0.0, fmt ("its gain-reduction meter too (max diff %g)", meterDiff));
+}
+
 int main()
 {
     testCrystalShift();
     testGritStrip();
     testSubForge();
     testClarion();
+    testDuress();
     return kt::finish();
 }

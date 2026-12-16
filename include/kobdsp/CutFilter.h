@@ -281,7 +281,7 @@ private:
     {
         const double f = std::clamp (freq, kind == Type::lowCut ? 1.0 : 10.0, 0.45 * fs);
         g = std::tan (3.14159265358979 * f / fs);
-        if (matched() && f != coefHz) { design (n, 2.0 * pi * f / fs, mc); coefHz = f; }
+        if (matched() && std::abs (f - coefHz) > 0.0) { design (n, 2.0 * pi * f / fs, mc); coefHz = f; }   // any change
     }
 
     void clearState() { for (auto& s : st) s = State {}; }
